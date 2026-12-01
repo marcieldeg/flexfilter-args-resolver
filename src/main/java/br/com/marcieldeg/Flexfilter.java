@@ -1,15 +1,22 @@
 package br.com.marcieldeg;
 
+import java.util.Objects;
+
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
 
-public class Flexfilter<T> {
-	private Specification<T> specification;
-	private Pageable pageable;
+/**
+ * Resultado da resolução de filtros: a specification e o pageable prontos para
+ * uso em um repositório Spring Data JPA.
+ */
+public final class Flexfilter<T> {
+
+	private final Specification<T> specification;
+	private final Pageable pageable;
 
 	public Flexfilter(Specification<T> specification, Pageable pageable) {
-		this.specification = specification;
-		this.pageable = pageable;
+		this.specification = Objects.requireNonNull(specification, "specification");
+		this.pageable = Objects.requireNonNull(pageable, "pageable");
 	}
 
 	public static <U> Flexfilter<U> of(Specification<U> specification, Pageable pageable) {
@@ -20,15 +27,7 @@ public class Flexfilter<T> {
 		return specification;
 	}
 
-	public void setSpecification(Specification<T> specification) {
-		this.specification = specification;
-	}
-
 	public Pageable getPageable() {
 		return pageable;
-	}
-
-	public void setPageable(Pageable pageable) {
-		this.pageable = pageable;
 	}
 }

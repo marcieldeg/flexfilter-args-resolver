@@ -1,13 +1,14 @@
 package br.com.marcieldeg;
 
-import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
+import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.function.BiFunction;
+import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -16,6 +17,7 @@ import java.util.stream.Stream;
 import jakarta.persistence.criteria.CriteriaBuilder;
 import jakarta.persistence.criteria.CriteriaBuilder.In;
 import jakarta.persistence.criteria.CriteriaQuery;
+import jakarta.persistence.criteria.Expression;
 import jakarta.persistence.criteria.Path;
 import jakarta.persistence.criteria.Predicate;
 import jakarta.persistence.criteria.Root;
@@ -23,202 +25,291 @@ import jakarta.persistence.criteria.Root;
 import org.springframework.data.jpa.domain.Specification;
 
 class FlexfilterSpecification<T> implements Specification<T> {
+
 	private static final long serialVersionUID = 3621985225091023586L;
 
-	private List<Filter> filters = new ArrayList<Filter>();
+	private static final String OPERATIONS_PATTERN = Stream.of(Operation.values()).map(Operation::name)
+			.collect(Collectors.joining("|"));
 
-	private FlexfilterSpecification() {
+	private static final Pattern FILTER_KEY_PATTERN = Pattern
+			.compile("^(?<field>[A-Za-z0-9_]+)(!(?<op>(?i:" + OPERATIONS_PATTERN + ")))?$");
+
+	private static final Set<String> OPERATION_NAMES = Stream.of(Operation.values()).map(Operation::name)
+			.collect(Collectors.toSet());
+
+	private static final char LIKE_ESCAPE_CHAR = '\\';
+
+	private final FlexfilterConfig config;
+	// ArrayList serializável embrulhada por unmodifiableList
+	@SuppressWarnings("serial")
+	private final List<Filter> filters;
+
+	private FlexfilterSpecification(FlexfilterConfig config, List<Filter> filters) {
+		this.config = config;
+		this.filters = Collections.unmodifiableList(new ArrayList<>(filters));
 	}
 
-	public static <U> FlexfilterSpecification<U> fromFilters(Map<String, String[]> filters) {
-		FlexfilterSpecification<U> specification = new FlexfilterSpecification<U>();
+	static <U> FlexfilterSpecification<U> fromFilters(Map<String, String[]> filters) {
+		return fromFilters(filters, FlexfilterConfig.defaults());
+	}
+
+	static <U> FlexfilterSpecification<U> fromFilters(Map<String, String[]> filters, FlexfilterConfig config) {
+		Objects.requireNonNull(filters, "filters");
+		Objects.requireNonNull(config, "config");
+
+		final List<Filter> parsedFilters = new ArrayList<>();
 
 		for (Entry<String, String[]> filter : filters.entrySet()) {
-			final Pattern pattern = Pattern.compile("^(?<field>[A-Z0-9_]+)(!(?<op>"
-					+ Stream.of(Operation.values()).map(Operation::name).collect(Collectors.joining("|")) + "))?$",
-					Pattern.CASE_INSENSITIVE);
-			final Matcher matcher = pattern.matcher(filter.getKey());
+			final String rawKey = filter.getKey();
+			if (rawKey == null)
+				continue;
+
+			final String key = extractFilterKey(rawKey, config);
+			if (key == null)
+				continue;
+
+			final Matcher matcher = FILTER_KEY_PATTERN.matcher(key);
 			if (!matcher.matches())
-				throw new UnsupportedOperationException("Invalid key " + filter.getKey());
+				throw new FlexfilterException("Invalid filter key '" + rawKey + "'");
 
-			for (String value : filter.getValue()) {
-				final Filter f = new Filter(//
-						matcher.group("field"), //
-						matcher.group("op") == null ? Operation.EQ
-								: Operation.valueOf(matcher.group("op").toUpperCase()), //
-						value);
-				specification.filters.add(f);
+			final String field = matcher.group("field");
+			if (!config.isFilterFieldAllowed(field))
+				throw new FlexfilterException("Filtering by field '" + field + "' is not allowed");
+
+			// uma chave sem '!' é sempre tratada como nome de campo com EQ; se ela
+			// coincide com um nome de operação, provavelmente o usuário esqueceu o campo
+			final String opGroup = matcher.group("op");
+			if (opGroup == null && OPERATION_NAMES.contains(key.toUpperCase(Locale.ROOT)))
+				throw new FlexfilterException("Invalid filter key '" + rawKey
+						+ "'. A bare key is treated as a field name with EQ; to use an operation use '<field>!"
+						+ key.toUpperCase(Locale.ROOT) + "'");
+
+			final Operation operation = opGroup == null ? Operation.EQ
+					: Operation.valueOf(opGroup.toUpperCase(Locale.ROOT));
+
+			final String[] values = filter.getValue();
+			if (values == null || values.length == 0) {
+				parsedFilters.add(new Filter(field, operation, ""));
+				continue;
 			}
+
+			for (String value : values)
+				parsedFilters.add(new Filter(field, operation, value == null ? "" : value));
 		}
 
-		return specification;
+		return new FlexfilterSpecification<>(config, parsedFilters);
 	}
 
-	@SuppressWarnings("rawtypes")
-	private Predicate createPredicate(Filter filter, Root<T> root,
-			BiFunction<Path<? extends Comparable>, Comparable, Predicate> f) {
-		Class<?> clazz = root.get(filter.field).getJavaType();
-		if (clazz == String.class)
-			return f.apply(root.<String>get(filter.field), filter.value);
-		else if (clazz == Long.class)
-			return f.apply(root.<Long>get(filter.field), Long.getLong(filter.value));
-		else if (clazz == BigDecimal.class)
-			return f.apply(root.<BigDecimal>get(filter.field), new BigDecimal(filter.value));
-		else if (clazz == LocalDate.class)
-			return f.apply(root.<LocalDate>get(filter.field), LocalDate.parse(filter.value));
-		else if (clazz == LocalDateTime.class)
-			return f.apply(root.<LocalDateTime>get(filter.field), LocalDateTime.parse(filter.value));
+	private static String extractFilterKey(String rawKey, FlexfilterConfig config) {
+		final String prefix = config.getFilterPrefix();
+		if (prefix != null) {
+			if (!rawKey.startsWith(prefix))
+				return null;
 
-		throw new UnsupportedOperationException(
-				filter.operation + " in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-	}
-
-	private Predicate createPredicateIn(Filter filter, Root<T> root, CriteriaBuilder builder) {
-		Class<?> clazz = root.get(filter.field).getJavaType();
-		if (clazz == String.class) {
-			In<String> in = builder.in(root.<String>get(filter.field));
-			for (String v : filter.value.split(","))
-				in.value(v);
-			return in;
-		} else if (clazz == Long.class) {
-			In<Long> in = builder.in(root.<Long>get(filter.field));
-			for (String v : filter.value.split(","))
-				in.value(Long.parseLong(v));
-			return in;
-		} else if (clazz == BigDecimal.class) {
-			In<BigDecimal> in = builder.in(root.<BigDecimal>get(filter.field));
-			for (String v : filter.value.split(","))
-				in.value(new BigDecimal(v));
-			return in;
+			final String key = rawKey.substring(prefix.length());
+			if (key.isEmpty())
+				throw new FlexfilterException("Invalid filter key '" + rawKey + "'");
+			return key;
 		}
 
-		throw new UnsupportedOperationException(
-				filter.operation + " in datatype " + root.get(filter.field).getJavaType().getSimpleName());
+		// comportamento legado: page/size/sort são consumidos pela paginação
+		if (isPaginationKey(rawKey))
+			return null;
+		return rawKey;
 	}
 
-	private Predicate createPredicateBw(Filter filter, Root<T> root, CriteriaBuilder builder) {
-		String[] values = filter.value.split(",");
-
-		if (values.length != 2)
-			throw new UnsupportedOperationException(filter.operation + " expects two values");
-
-		Class<?> clazz = root.get(filter.field).getJavaType();
-		if (clazz == String.class)
-			return builder.between(root.<String>get(filter.field), values[0], values[1]);
-		else if (clazz == Long.class)
-			return builder.between(root.<Long>get(filter.field), Long.parseLong(values[0]), Long.parseLong(values[1]));
-		else if (clazz == BigDecimal.class)
-			return builder.between(root.<BigDecimal>get(filter.field), new BigDecimal(values[0]),
-					new BigDecimal(values[1]));
-		else if (clazz == LocalDateTime.class)
-			return builder.between(root.<LocalDateTime>get(filter.field), LocalDateTime.parse(values[0]),
-					LocalDateTime.parse(values[1]));
-
-		throw new UnsupportedOperationException(
-				filter.operation + " in datatype " + root.get(filter.field).getJavaType().getSimpleName());
+	private static boolean isPaginationKey(String key) {
+		return key.equalsIgnoreCase("page") || key.equalsIgnoreCase("size") || key.equalsIgnoreCase("sort");
 	}
 
-	@SuppressWarnings("unchecked")
+	private Predicate predicate(Filter filter, Root<T> root, CriteriaBuilder builder) {
+		final Path<?> path = path(root, filter);
+		final Class<?> javaType = path.getJavaType();
+
+		switch (filter.operation) {
+		case EQ:
+			return builder.equal(path, convert(filter.value, javaType, filter));
+		case NE:
+			return builder.notEqual(path, convert(filter.value, javaType, filter));
+		case GE:
+		case GT:
+		case LE:
+		case LT:
+			return comparison(builder, path, convert(filter.value, javaType, filter), filter);
+		case NL:
+			return builder.isNull(path);
+		case NNL:
+			return builder.isNotNull(path);
+		case IN:
+			return in(builder, path, filter);
+		case NIN:
+			return in(builder, path, filter).not();
+		case BW:
+			return between(builder, path, filter);
+		case NBW:
+			return between(builder, path, filter).not();
+		case LK:
+			return like(builder, path, filter, LikeMode.CONTAINS);
+		case NLK:
+			return like(builder, path, filter, LikeMode.NOT_CONTAINS);
+		case SW:
+			return like(builder, path, filter, LikeMode.STARTS_WITH);
+		case NSW:
+			return like(builder, path, filter, LikeMode.NOT_STARTS_WITH);
+		case EW:
+			return like(builder, path, filter, LikeMode.ENDS_WITH);
+		case NEW:
+			return like(builder, path, filter, LikeMode.NOT_ENDS_WITH);
+		default:
+			throw new FlexfilterException("Unsupported operation " + filter.operation);
+		}
+	}
+
+	private Path<?> path(Root<T> root, Filter filter) {
+		try {
+			return root.get(filter.field);
+		} catch (IllegalArgumentException e) {
+			throw new FlexfilterException("Unknown field '" + filter.field + "'", e);
+		}
+	}
+
+	private Object convert(String value, Class<?> javaType, Filter filter) {
+		if (!config.supports(javaType))
+			throw new FlexfilterException("Operation " + filter.operation + " is not supported for datatype "
+					+ javaType.getSimpleName() + " (field '" + filter.field + "')");
+
+		try {
+			return config.convert(value, javaType);
+		} catch (FlexfilterException e) {
+			throw new FlexfilterException(
+					"Invalid value '" + value + "' for field '" + filter.field + "': " + e.getMessage(), e);
+		} catch (RuntimeException e) {
+			throw new FlexfilterException(
+					"Invalid value '" + value + "' for field '" + filter.field + "': " + e.getMessage(), e);
+		}
+	}
+
+	@SuppressWarnings({ "rawtypes", "unchecked" })
+	private Predicate comparison(CriteriaBuilder builder, Path<?> path, Object value, Filter filter) {
+		if (!(value instanceof Comparable))
+			throw new FlexfilterException(
+					filter.operation + " is only supported for Comparable fields (field '" + filter.field + "')");
+
+		final Expression expression = path;
+		final Comparable comparable = (Comparable) value;
+		switch (filter.operation) {
+		case GE:
+			return builder.greaterThanOrEqualTo(expression, comparable);
+		case GT:
+			return builder.greaterThan(expression, comparable);
+		case LE:
+			return builder.lessThanOrEqualTo(expression, comparable);
+		case LT:
+			return builder.lessThan(expression, comparable);
+		default:
+			throw new FlexfilterException("Unsupported comparison operation " + filter.operation);
+		}
+	}
+
+	@SuppressWarnings({ "rawtypes", "unchecked" })
+	private Predicate in(CriteriaBuilder builder, Path<?> path, Filter filter) {
+		final String[] values = splitList(filter.value, filter);
+		final In in = builder.in((Expression) path);
+		for (String value : values)
+			in.value(convert(value, path.getJavaType(), filter));
+		return in;
+	}
+
+	@SuppressWarnings({ "rawtypes", "unchecked" })
+	private Predicate between(CriteriaBuilder builder, Path<?> path, Filter filter) {
+		final String[] values = split(filter.value, filter, 2);
+		final Object start = convert(values[0], path.getJavaType(), filter);
+		final Object end = convert(values[1], path.getJavaType(), filter);
+
+		if (!(start instanceof Comparable) || !(end instanceof Comparable))
+			throw new FlexfilterException(
+					filter.operation + " is only supported for Comparable fields (field '" + filter.field + "')");
+
+		return builder.between((Expression) path, (Comparable) start, (Comparable) end);
+	}
+
+	private Predicate like(CriteriaBuilder builder, Path<?> path, Filter filter, LikeMode mode) {
+		if (path.getJavaType() != String.class)
+			throw new FlexfilterException(
+					filter.operation + " is only supported for String fields (field '" + filter.field + "')");
+
+		@SuppressWarnings("unchecked")
+		final Expression<String> expression = (Expression<String>) path;
+		final String pattern = mode.prefix + escapeLike(filter.value) + mode.suffix;
+		return mode.negated ? builder.notLike(expression, pattern, LIKE_ESCAPE_CHAR)
+				: builder.like(expression, pattern, LIKE_ESCAPE_CHAR);
+	}
+
+	private static String[] splitList(String value, Filter filter) {
+		if (value == null)
+			throw new FlexfilterException(filter.operation + " requires a value");
+
+		final String[] values = value.split(",", -1);
+		for (int i = 0; i < values.length; i++)
+			values[i] = values[i].trim();
+		return values;
+	}
+
+	private static String[] split(String value, Filter filter, int expected) {
+		final String[] values = splitList(value, filter);
+		if (values.length != expected)
+			throw new FlexfilterException(
+					filter.operation + " expects " + expected + " comma-separated value(s)");
+		return values;
+	}
+
+	/**
+	 * Escapa os curingas do LIKE ('%', '_' e o próprio caractere de escape) para
+	 * que valores informados pelo usuário sejam tratados literalmente.
+	 */
+	private static String escapeLike(String value) {
+		return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+	}
+
 	@Override
 	public Predicate toPredicate(Root<T> root, CriteriaQuery<?> query, CriteriaBuilder builder) {
-		List<Predicate> predicates = new ArrayList<>();
+		if (filters.isEmpty())
+			return builder.conjunction();
 
+		final List<Predicate> predicates = new ArrayList<>(filters.size());
 		for (Filter filter : filters)
-			switch (filter.operation) {
-			case EQ:
-				predicates.add(createPredicate(filter, root, builder::equal));
-				break;
-			case NE:
-				predicates.add(createPredicate(filter, root, builder::notEqual));
-				break;
-			case GE:
-				predicates.add(createPredicate(filter, root, builder::greaterThanOrEqualTo));
-				break;
-			case GT:
-				predicates.add(createPredicate(filter, root, builder::greaterThan));
-				break;
-			case LE:
-				predicates.add(createPredicate(filter, root, builder::lessThanOrEqualTo));
-				break;
-			case LT:
-				predicates.add(createPredicate(filter, root, builder::lessThan));
-				break;
-			case NL:
-				predicates.add(builder.isNull(root.get(filter.field)));
-				break;
-			case NNL:
-				predicates.add(builder.isNotNull(root.get(filter.field)));
-				break;
-			case IN:
-				predicates.add(createPredicateIn(filter, root, builder));
-				break;
-			case NIN:
-				predicates.add(createPredicateIn(filter, root, builder).not());
-				break;
-			case BW:
-				predicates.add(createPredicateBw(filter, root, builder));
-				break;
-			case NBW:
-				predicates.add(createPredicateBw(filter, root, builder).not());
-				break;
-			case LK:
-				if (root.get(filter.field).getJavaType() == String.class)
-					predicates.add(builder.like(root.<String>get(filter.field), "%" + filter.value + "%"));
-				else
-					throw new UnsupportedOperationException(
-							"LIKE in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-				break;
-			case NLK:
-				if (root.get(filter.field).getJavaType() == String.class)
-					predicates.add(builder.notLike(root.<String>get(filter.field), "%" + filter.value + "%"));
-				else
-					throw new UnsupportedOperationException(
-							"NLIKE in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-				break;
-			case SW:
-				if (root.get(filter.field).getJavaType() == String.class)
-					predicates.add(builder.like(root.<String>get(filter.field), filter.value + "%"));
-				else
-					throw new UnsupportedOperationException(
-							"START in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-				break;
-			case NSW:
-				if (root.get(filter.field).getJavaType() == String.class)
-					predicates.add(builder.notLike(root.<String>get(filter.field), filter.value + "%"));
-				else
-					throw new UnsupportedOperationException(
-							"NSTART in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-				break;
-			case EW:
-				if (root.get(filter.field).getJavaType() == String.class)
-					predicates.add(builder.like(root.<String>get(filter.field), "%" + filter.value));
-				else
-					throw new UnsupportedOperationException(
-							"END in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-				break;
-			case NEW:
-				if (root.get(filter.field).getJavaType() == String.class)
-					predicates.add(builder.notLike(root.<String>get(filter.field), "%" + filter.value));
-				else
-					throw new UnsupportedOperationException(
-							"NEND in datatype " + root.get(filter.field).getJavaType().getSimpleName());
-				break;
-			}
+			predicates.add(predicate(filter, root, builder));
 
-		return builder.and(predicates.stream().toArray(Predicate[]::new));
+		return builder.and(predicates.toArray(new Predicate[0]));
+	}
+
+	private enum LikeMode {
+		CONTAINS("%", "%", false), NOT_CONTAINS("%", "%", true), STARTS_WITH("", "%", false),
+		NOT_STARTS_WITH("", "%", true), ENDS_WITH("%", "", false), NOT_ENDS_WITH("%", "", true);
+
+		private final String prefix;
+		private final String suffix;
+		private final boolean negated;
+
+		LikeMode(String prefix, String suffix, boolean negated) {
+			this.prefix = prefix;
+			this.suffix = suffix;
+			this.negated = negated;
+		}
 	}
 
 	public static enum Operation {
 		EQ, NE, GT, GE, LT, LE, IN, NIN, BW, NBW, NL, NNL, LK, NLK, SW, NSW, EW, NEW
 	}
 
-	public static class Filter {
+	public static class Filter implements Serializable {
+		private static final long serialVersionUID = 1L;
+
 		public final String field;
 		public final Operation operation;
 		public final String value;
 
 		public Filter(String field, Operation operation, String value) {
-			super();
 			this.field = field;
 			this.operation = operation;
 			this.value = value;

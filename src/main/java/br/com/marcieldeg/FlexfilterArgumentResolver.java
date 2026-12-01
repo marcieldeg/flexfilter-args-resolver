@@ -2,6 +2,7 @@ package br.com.marcieldeg;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 import org.springframework.core.MethodParameter;
 import org.springframework.data.domain.Pageable;
@@ -12,9 +13,20 @@ import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.method.support.ModelAndViewContainer;
 
 public class FlexfilterArgumentResolver implements HandlerMethodArgumentResolver {
+
+	private final FlexfilterConfig config;
+
+	public FlexfilterArgumentResolver() {
+		this(FlexfilterConfig.defaults());
+	}
+
+	public FlexfilterArgumentResolver(FlexfilterConfig config) {
+		this.config = Objects.requireNonNull(config, "config");
+	}
+
 	@Override
 	public boolean supportsParameter(MethodParameter parameter) {
-		return parameter.getParameterType().equals(Flexfilter.class);
+		return Flexfilter.class.isAssignableFrom(parameter.getParameterType());
 	}
 
 	@Override
@@ -22,11 +34,8 @@ public class FlexfilterArgumentResolver implements HandlerMethodArgumentResolver
 			NativeWebRequest webRequest, WebDataBinderFactory binderFactory) throws Exception {
 		final Map<String, String[]> params = new HashMap<>(webRequest.getParameterMap());
 
-		// processa a parte de paginação
-		final Pageable pageable = FlexfilterPaginationHelper.fromFilters(params);
-
-		// processa a parte de especificação
-		final Specification<?> specification = FlexfilterSpecification.fromFilters(params);
+		final Pageable pageable = FlexfilterPaginationHelper.fromFilters(params, config);
+		final Specification<?> specification = FlexfilterSpecification.fromFilters(params, config);
 
 		return new Flexfilter<>(specification, pageable);
 	}
